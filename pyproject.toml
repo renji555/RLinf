@@ -134,6 +134,7 @@ include = ["rlinf*"]
 exclude = ["tests*", "docs*", "examples*", "docker*", "toolkits*"]
 
 [tool.setuptools.package-data]
+"rlinf.utils" = ["ppo_video_catalog.html", "ppo_video_detail.html"]
 rlinf = ["**/*.yaml", "**/*.yml"]
 
 [tool.ruff]

@@ -62,6 +62,7 @@ class EnvWorker(Worker):
     _train_policy_obs_spec = PolicyObsSpec()
     _eval_policy_obs_spec = PolicyObsSpec()
     collect_final_values = True
+    _ppo_video_overlay = False
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -169,6 +170,10 @@ class EnvWorker(Worker):
             else False
         )
         if self.enable_train:
+            video_cfg = self.train_assignment.cfg.get("video_cfg", {})
+            self._ppo_video_overlay = video_cfg.get(
+                "save_video", False
+            ) and video_cfg.get("ppo_overlay", False)
             self.enable_online_lerobot = bool(
                 OmegaConf.select(
                     self.cfg,
@@ -681,6 +686,17 @@ class EnvWorker(Worker):
 
         return infer_batch_size(data)
 
+    def annotate_ppo_videos(self, step: int, actor_world_size: int) -> None:
+        """Attach completed training metrics to this worker's rollout videos."""
+        for env in self.env_list:
+            annotate = get_env_attr(env, "annotate_ppo_videos")
+            if callable(annotate):
+                paths = annotate(
+                    self.cfg.runner.logger.log_path, step, actor_world_size
+                )
+                for path in paths:
+                    self.log_info(f"PPO metrics overlaid on video: {path}")
+
     def finish_rollout(self, mode="train"):
         # Seeds restart at zero for every env of a heterogeneous mode, so each env
         # writes its videos under its own name.
@@ -962,6 +978,12 @@ class EnvWorker(Worker):
         key: TrajectoryKey | None,
     ) -> None:
         if key is not None:
+            if self._ppo_video_overlay:
+                from rlinf.utils.rollout_video import make_sample_ids
+
+                policy_input.obs["video_sample_id"] = make_sample_ids(
+                    key, self.train_num_envs_per_stage
+                )
             policy_input.sources = [
                 TrajectorySource(key=key, size=self.train_num_envs_per_stage)
             ]
@@ -1280,6 +1302,21 @@ class EnvWorker(Worker):
                         # Snapshot before stepping; environments may reuse obs buffers.
                         initial_observation = clone_nested_to_cpu(
                             env_outputs[stage_id].obs
+                        )
+                    if self._ppo_video_overlay:
+                        set_context = get_env_attr(
+                            self.env_list[stage_id], "set_ppo_video_context"
+                        )
+                        if not callable(set_context):
+                            raise RuntimeError(
+                                "PPO video overlay requires RecordVideo."
+                            )
+                        set_context(
+                            self._trajectory_step,
+                            epoch,
+                            self._rank,
+                            stage_id,
+                            chunk_step_idx,
                         )
                     env_output, env_info, chunk_step_data = self.env_interact_step(
                         actions,

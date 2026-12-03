@@ -1,0 +1,37 @@
+defaults:
+  - libero_10_ppo_cosmos3
+  - _self_
+
+cluster:
+  component_placement:
+    actor,env,rollout: 0-3
+
+runner:
+  logger:
+    experiment_name: libero_spatial_ppo_cosmos3_frozen_logprob
+  max_epochs: 1
+  max_steps: 1
+  val_check_interval: -1
+  save_interval: -1
+  resume_dir: null
+
+algorithm:
+  freeze_actor_updates: true
+  recompute_logprobs: false
+  wam_frozen_logprob_probe:
+    enabled: true
+    chunk_logprob_atol: 0.0
+    ratio_atol: 0.0
+
+env:
+  train:
+    rollout_epoch: 1
+    total_num_envs: 64
+    max_steps_per_rollout_epoch: 160
+    video_cfg:
+      save_video: false
+      ppo_overlay: false
+
+actor:
+  global_batch_size: 1024
+  micro_batch_size: 128

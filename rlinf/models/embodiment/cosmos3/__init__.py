@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build a Cosmos3 action-policy for RLinf SFT.
+"""Build Cosmos3 policies for RLinf SFT and embodied PPO.
 
 Builds cosmos's *training* config directly, then disables only its internal
 FSDP/CP/CFGP (via ``enable_inference_mode`` so AC + EMA stay on) -- RLinf's
@@ -25,6 +25,8 @@ sharded to GPU later by FSDP2. Model defaults live in the Hydra config group
 from __future__ import annotations
 
 import contextlib
+import copy
+import json
 import os
 import re
 from pathlib import Path
@@ -48,6 +50,46 @@ def _cosmos_framework_root() -> Path:
     import cosmos_framework
 
     return Path(cosmos_framework.__file__).resolve().parent.parent
+
+
+def _apply_ppo_checkpoint_config(cosmos_cfg, model_cfg: DictConfig) -> None:
+    """Use checkpoint architecture while retaining the RLinf recipe's runtime settings."""
+    from cosmos_framework.inference.common.config import structure_config
+    from cosmos_framework.inference.common.public_model_config import (
+        load_model_config_from_hf_config,
+    )
+
+    root = Path(str(model_cfg.model_path)).expanduser()
+    candidates = (root / "model" / "config.json", root / "config.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        raw = json.loads(path.read_text())
+        if "model" not in raw:
+            continue
+        checkpoint_model = structure_config(
+            load_model_config_from_hf_config(raw), DictConfig
+        )
+        recipe = cosmos_cfg.model.config
+        for key in (
+            "action_gen",
+            "activation_checkpointing",
+            "compile",
+            "ema",
+            "max_num_tokens_after_packing",
+            "parallelism",
+            "rectified_flow_training_config",
+        ):
+            checkpoint_model.config[key] = copy.deepcopy(getattr(recipe, key))
+        checkpoint_model.config.diffusion_expert_config.load_weights_from_pretrained = (
+            recipe.diffusion_expert_config.load_weights_from_pretrained
+        )
+        cosmos_cfg.model = checkpoint_model
+        logger.info("Cosmos3 PPO: loaded model architecture from %s", path)
+        return
+    raise FileNotFoundError(
+        f"WAM PPO requires checkpoint model metadata in one of {candidates}."
+    )
 
 
 def _promote_scalar_params_to_1d(model: nn.Module) -> None:
@@ -159,13 +201,13 @@ def load_inference_checkpoint(model: Cosmos3Policy, checkpoint_path: str) -> Non
 
 
 def get_model(cfg: DictConfig, torch_dtype=None):
-    """Build and warm-start a ``Cosmos3Policy`` for RLinf SFT.
+    """Build and warm-start a Cosmos3 SFT or PPO policy.
 
-    ``torch_dtype`` is accepted only for model-builder registry signature parity;
-    cosmos sets precision from its own config, so it is unused here.
+    SFT retains native Cosmos precision. PPO uses ``torch_dtype`` for trainable
+    master parameters, with compute precision managed by RLinf FSDP.
 
-    Returns a ``Cosmos3Policy`` wrapping a cosmos-FSDP-disabled ``OmniMoTModel``
-    with AC + EMA on, ready for RLinf ``FSDPModelManager`` to ``fully_shard``.
+    Returns a policy wrapping a cosmos-FSDP-disabled ``OmniMoTModel``, ready
+    for RLinf ``FSDPModelManager`` to ``fully_shard``.
     """
     import cosmos_framework.model.generator.omni_mot_model as omni_mot_model
     from cosmos_framework.configs.base.config import make_config
@@ -175,6 +217,7 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     from cosmos_framework.utils.lazy_config import instantiate
 
     model_path = cfg.get("model_path")
+    is_rl = cfg.get("cosmos3", {}).get("task") == "rl"
 
     # Build + instantiate under cosmos-framework root (its configs use paths
     # relative to that root).
@@ -182,7 +225,25 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         cosmos3_cfg = make_config()
         experiment_name = "action_policy_libero_nano"
         cosmos3_cfg = override(cosmos3_cfg, ["--", f"experiment={experiment_name}"])
-        _apply_checkpoint_model_config(cosmos3_cfg, cfg)
+        if is_rl:
+            _apply_ppo_checkpoint_config(cosmos3_cfg, cfg)
+            if cfg.get("tokenizer_path"):
+                from cosmos_framework.data.generator.processors import (
+                    build_processor_lazy,
+                )
+                from cosmos_framework.utils.lazy_config import LazyCall
+
+                cosmos3_cfg.model.config.vlm_config.tokenizer = LazyCall(
+                    build_processor_lazy
+                )(tokenizer_type=str(cfg.tokenizer_path), config_variant="hf")
+            vae_path = cfg.get("wan_vae_path") or os.environ.get("WAN_VAE_PATH")
+            if vae_path:
+                tokenizer = cosmos3_cfg.model.config.tokenizer
+                tokenizer.vae_path = str(vae_path)
+                tokenizer.bucket_name = ""
+                tokenizer.object_store_credential_path_pretrained = ""
+        else:
+            _apply_checkpoint_model_config(cosmos3_cfg, cfg)
 
         # Disable cosmos internal FSDP/CP/CFGP at any world size; RLinf FSDP owns
         # fully_shard. enable_inference_mode avoids degrees=1 re-enabling cosmos
@@ -198,7 +259,8 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         cosmos3_cfg.model.config.compile.enabled = bool(
             cfg.get("compile_enabled", False)
         )
-        _configure_sft_objective(cosmos3_cfg.model.config, cfg)
+        if not is_rl:
+            _configure_sft_objective(cosmos3_cfg.model.config, cfg)
 
         # cosmos probes on CPU unless get_backend() == "nccl", which RLinf's lazily
         # bound group never reports; the probe is diagnostic only, so skip it.
@@ -244,6 +306,28 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     # FSDP2 cannot shard 0-d params.
     _promote_scalar_params_to_1d(cosmos3_model)
 
+    if is_rl:
+        from rlinf.config import torch_dtype_from_precision
+        from rlinf.models.embodiment.cosmos3.sampling.scoring import align_ppo_scoring
+        from rlinf.models.embodiment.cosmos3.tasks.rl import Cosmos3RL
+
+        # Reduced BF16 accumulation can select different precision at different
+        # packed token counts, changing frozen-policy PPO likelihood ratios.
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        logger.info(
+            "Cosmos3 PPO: allow_bf16_reduced_precision_reduction=%s",
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+        )
+        align_ppo_scoring(cosmos3_model.net)
+        policy = Cosmos3RL(cosmos3_model, cfg)
+        # FSDP retains FP32 trainable master weights and gathers BF16 for compute.
+        dtype = torch_dtype or torch_dtype_from_precision(cfg.get("precision", "fp32"))
+        for param in policy.parameters():
+            if param.requires_grad:
+                param.data = param.data.to(dtype=dtype)
+        if cfg.get("load_to_device", False):
+            policy.to(device="cuda")
+        return policy
     return Cosmos3Policy(
         cosmos3_model,
         lr_multipliers=dict(cfg.get("lr_multipliers", {})),
