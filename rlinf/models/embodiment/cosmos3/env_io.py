@@ -33,49 +33,35 @@ from rlinf.models.embodiment.cosmos3.transforms import (
 class Cosmos3EnvIO:
     """Handle native rollout I/O and provide the policy's LIBERO action normalizer."""
 
+    _task_bytes_limit = 4096
+
     def _get_action_normalizer(self):
         """Resolve the shared, unclamped LIBERO rot6d training/inference stats."""
         from cosmos_framework.data.generator.action.utils import action_processing
 
         cfg = self._rollout_config
         if self._action_normalizer is None:
-            default_stats = (
+            stats = cfg.get("action_stats_path") or (
                 Path(action_processing.__file__).parents[1]
                 / "normalizer_stats/libero_native_frame_wise_relative_rot6d.json"
             )
             self._action_normalizer = action_processing.load_action_normalizer(
                 "quantile_rot",
-                stats_path=cfg.get("action_stats_path") or default_stats,
+                stats_path=stats,
                 stats_key="global_raw",
                 apply_forward_clamp=False,
                 expected_dim=10,
             )
         return self._action_normalizer
 
-    def _prepare_rollout_batch(
-        self, env_obs: dict[str, Any]
-    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    def _pack_observations(
+        self, cameras: list[torch.Tensor], tasks: list[str]
+    ) -> dict[str, Any]:
         from cosmos_framework.data.generator.action.utils.json_formatter import (
             ActionPromptJsonFormatter,
         )
-        from cosmos_framework.data.generator.action.utils.transforms import (
-            build_sequence_plan_from_mode,
-        )
         from cosmos_framework.inference.action import build_action_batch
         from cosmos_framework.inference.args import ModelMode
-
-        main = env_obs.get("main_images")
-        if main is None:
-            main = env_obs.get("images")
-        cameras = [as_uint8_bhwc(main)]
-        if env_obs.get("wrist_images") is not None:
-            cameras.append(as_uint8_bhwc(env_obs["wrist_images"]))
-        batch_size = cameras[0].shape[0]
-        tasks = env_obs.get("task_descriptions")
-        if tasks is None:
-            tasks = env_obs.get("task")
-        if isinstance(tasks, str):
-            tasks = [tasks] * batch_size
 
         cfg = self._rollout_config
         action_model_mode = cfg.get("action_model_mode", "wam")
@@ -121,6 +107,10 @@ class Cosmos3EnvIO:
             item[self.omni.input_caption_key] = [caption]
             item["prompt"] = [caption]
             if action_model_mode == "policy":
+                from cosmos_framework.data.generator.action.utils.transforms import (
+                    build_sequence_plan_from_mode,
+                )
+
                 # Keep horizon metadata in the prompt, but only encode observed pixels.
                 item[self.omni.input_video_key] = [
                     [item[self.omni.input_video_key][0][0][:, :1].contiguous()]
@@ -141,7 +131,26 @@ class Cosmos3EnvIO:
             if key != "image_size"
         }
         batch["image_size"] = torch.cat([item["image_size"] for item in items])
+        return batch
 
+    def _prepare_rollout_batch(
+        self, env_obs: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        main = env_obs.get("main_images")
+        if main is None:
+            main = env_obs.get("images")
+        cameras = [as_uint8_bhwc(main)]
+        if env_obs.get("wrist_images") is not None:
+            cameras.append(as_uint8_bhwc(env_obs["wrist_images"]))
+        batch_size = cameras[0].shape[0]
+        tasks = env_obs.get("task_descriptions")
+        if tasks is None:
+            tasks = env_obs.get("task")
+        if isinstance(tasks, str):
+            tasks = [tasks] * batch_size
+
+        batch = self._pack_observations(cameras, tasks)
+        cfg = self._rollout_config
         # Fixed-width text keeps replay tensors concatenable across rollout calls.
         tokens = self.omni.tokenize_text(
             batch[self.omni.input_caption_key], pad_token_id=-1, device=self.device
@@ -252,3 +261,93 @@ class Cosmos3EnvIO:
             "forward_inputs": forward_inputs,
             "model_actions": model_actions,
         }
+
+    @staticmethod
+    def _images(images: Any) -> torch.Tensor:
+        if isinstance(images, (list, tuple)):
+            images = torch.stack([torch.as_tensor(image) for image in images])
+        images = torch.as_tensor(images).detach().cpu()
+        if images.ndim == 5 and images.shape[1] == 1:
+            images = images[:, 0]
+        if images.ndim != 4 or images.shape[0] == 0:
+            raise ValueError(
+                f"Expected nonempty RGB [B,H,W,3] or [B,3,H,W], got {images.shape}."
+            )
+        if images.shape[-1] != 3 and images.shape[1] == 3:
+            images = images.permute(0, 2, 3, 1)
+        if images.shape[-1] != 3 or not torch.isfinite(images).all():
+            raise ValueError("Expected finite three-channel RGB images.")
+        if images.min() < 0 or images.max() > 255:
+            raise ValueError("Expected RGB pixels in [0,255].")
+        if images.is_floating_point() and images.max() <= 1:
+            images = images * 255
+        return images.to(torch.uint8).contiguous()
+
+    def replay_observation(self, env_obs: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """Store exact task strings and cameras in batch-first replay tensors."""
+        image = env_obs.get("main_images", env_obs.get("images"))
+        if image is None:
+            raise ValueError("WAM PPO requires env_obs['main_images'].")
+        image = self._images(image)
+        batch_size = image.shape[0]
+        tasks = env_obs.get("task_descriptions", env_obs.get("task"))
+        if isinstance(tasks, str):
+            tasks = [tasks] * batch_size
+        if tasks is None or len(tasks) != batch_size:
+            raise ValueError(f"Expected {batch_size} task descriptions.")
+        task_bytes = torch.zeros(batch_size, self._task_bytes_limit, dtype=torch.uint8)
+        task_lengths = torch.empty(batch_size, dtype=torch.long)
+        for index, task in enumerate(tasks):
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError("WAM PPO requires nonempty task descriptions.")
+            encoded = task.encode("utf-8")
+            if len(encoded) > self._task_bytes_limit:
+                raise ValueError(f"Task exceeds {self._task_bytes_limit} UTF-8 bytes.")
+            task_bytes[index, : len(encoded)] = torch.tensor(
+                list(encoded), dtype=torch.uint8
+            )
+            task_lengths[index] = len(encoded)
+        result = {
+            "observation/image": image,
+            "task_bytes": task_bytes,
+            "task_lengths": task_lengths,
+        }
+        if env_obs.get("wrist_images") is not None:
+            wrist = self._images(env_obs["wrist_images"])
+            if wrist.shape[0] != batch_size:
+                raise ValueError(
+                    "Main and wrist cameras must have matching batch sizes."
+                )
+            result["observation/wrist_image"] = wrist
+        if "video_sample_id" in env_obs:
+            sample_ids = torch.as_tensor(env_obs["video_sample_id"]).detach().cpu()
+            if sample_ids.dtype != torch.long or sample_ids.shape != (batch_size, 6):
+                raise ValueError("Expected video_sample_id int64 [B,6].")
+            result["video_sample_id"] = sample_ids
+        return result
+
+    def native_batch(self, replay: dict[str, torch.Tensor]) -> dict[str, Any]:
+        """Build the same WAM prompt and image conditioning for rollout and update."""
+        cameras = [replay["observation/image"].detach().cpu()]
+        if "observation/wrist_image" in replay:
+            cameras.append(replay["observation/wrist_image"].detach().cpu())
+        encoded = replay["task_bytes"].detach().cpu()
+        lengths = replay["task_lengths"].detach().cpu()
+        tasks = [
+            bytes(row[: int(length)].tolist()).decode("utf-8")
+            for row, length in zip(encoded, lengths)
+        ]
+        return self._pack_observations(cameras, tasks)
+
+    def decode_actions(self, normalized: torch.Tensor) -> torch.Tensor:
+        """Denormalize LIBERO rot6d actions and execute only the configured prefix."""
+        from cosmos_framework.data.generator.action.utils.pose_utils import (
+            convert_rotation,
+        )
+
+        raw = self._get_action_normalizer().denormalize_action(normalized[..., :10])
+        rotation = convert_rotation(
+            raw[..., 3:9], input_format="rot6d", output_format="axisangle"
+        )
+        actions = torch.cat([raw[..., :3], rotation, raw[..., 9:10]], dim=-1)
+        return actions[:, : int(self.model_cfg.num_action_chunks)].contiguous()
